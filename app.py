@@ -102,8 +102,9 @@ class OCRWorker(QThread):
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("YOLO Object Detection Viewer")
+        self.setWindowTitle("YOLO Object Detection Viewer - Press 't' to toggle detection")
         self.setMinimumSize(800, 600)
+        self.setFocusPolicy(Qt.StrongFocus)  # Enable keyboard focus
         self.ptz = PtzCamera()
         self.ocr_recognizer = OCRZoomRecognizer()
 
@@ -188,6 +189,27 @@ class MainWindow(QWidget):
         self.movement_timer = QTimer()
         self.movement_timer.setSingleShot(True)
         self.movement_timer.timeout.connect(self.stop_camera_movement)
+        
+        # YOLO detection toggle state
+        self.yolo_enabled = True
+
+    def keyPressEvent(self, event):
+        """Handle keyboard events"""
+        if event.text().lower() == 't':
+            self.toggle_yolo_detection()
+        super().keyPressEvent(event)
+    
+    def toggle_yolo_detection(self):
+        """Toggle YOLO object detection on/off"""
+        self.yolo_enabled = not self.yolo_enabled
+        status = "ENABLED" if self.yolo_enabled else "DISABLED"
+        print(f"[YOLO] Object detection {status}")
+        
+        # Clear detections when disabled
+        if not self.yolo_enabled:
+            self.detections = []
+            self.overlay_list.clear()
+            self.selected_object_key = None
 
     def update_frame(self):
         ret, frame = self.cap.read()
@@ -195,7 +217,10 @@ class MainWindow(QWidget):
             return
 
         self.last_frame = frame.copy()
-        self.worker.update_frame(frame)
+        
+        # Only send frame to YOLO worker if detection is enabled
+        if self.yolo_enabled:
+            self.worker.update_frame(frame)
 
         frame_h, frame_w = frame.shape[:2]
         self.target_found = False
@@ -225,6 +250,8 @@ class MainWindow(QWidget):
 
         # Draw detection boxes
         for det in self.detections:
+            if not self.yolo_enabled:
+                continue
             x1, y1, x2, y2 = det['bbox']
             mp = det['mp']
             label = det['label']
@@ -320,6 +347,12 @@ class MainWindow(QWidget):
                 self.last_zoom_action = None
                 self.zoom_cooldown = 0
 
+        # Draw YOLO detection status indicator
+        status_text = "YOLO: ON" if self.yolo_enabled else "YOLO: OFF"
+        status_color = (0, 255, 0) if self.yolo_enabled else (0, 0, 255)  # Green if on, Red if off
+        cv2.putText(frame, status_text, (frame_w - 150, 30), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+        
         # Show main feed
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb_frame.shape
