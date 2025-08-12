@@ -14,6 +14,44 @@ from detection_smoother import DetectionSmoother
 from ocr_zoom_recognizer import OCRZoomRecognizer
 
 
+class KeyboardHandler(QThread):
+    """Separate thread for handling keyboard input"""
+    
+    # Signals for different keyboard events
+    toggle_yolo_signal = pyqtSignal()
+    key_pressed_signal = pyqtSignal(str)  # Generic signal for any key press
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.running = False
+        self.parent_widget = parent
+        
+    def run(self):
+        """Main thread loop - this will be expanded for more complex keyboard handling"""
+        self.running = True
+        # Note: This thread monitors keyboard events through the parent widget's events
+        # The actual event handling is done through Qt's event system
+        while self.running:
+            self.msleep(10)  # Small delay to prevent high CPU usage
+    
+    def stop(self):
+        """Stop the keyboard handler thread"""
+        self.running = False
+        self.quit()
+        self.wait()
+    
+    def handle_key_press(self, key_text):
+        """Process keyboard input and emit appropriate signals"""
+        key_lower = key_text.lower()
+        
+        # Emit specific signals for known commands
+        if key_lower == 't':
+            self.toggle_yolo_signal.emit()
+        
+        # Emit generic signal for any key press (for future extensions)
+        self.key_pressed_signal.emit(key_lower)
+
+
 class ClickableLabel(QLabel):
     clicked = pyqtSignal(int, int)  # Signal to emit x, y coordinates
     wheel_zoomed = pyqtSignal(int)  # Signal to emit zoom direction (1 for in, -1 for out)
@@ -192,12 +230,23 @@ class MainWindow(QWidget):
         
         # YOLO detection toggle state
         self.yolo_enabled = True
+        
+        # Initialize keyboard handler thread
+        self.keyboard_handler = KeyboardHandler(self)
+        self.keyboard_handler.toggle_yolo_signal.connect(self.toggle_yolo_detection)
+        self.keyboard_handler.key_pressed_signal.connect(self.handle_generic_key_press)
+        self.keyboard_handler.start()
 
     def keyPressEvent(self, event):
-        """Handle keyboard events"""
-        if event.text().lower() == 't':
-            self.toggle_yolo_detection()
+        """Handle keyboard events - now delegated to KeyboardHandler thread"""
+        # Pass the key press to the keyboard handler
+        self.keyboard_handler.handle_key_press(event.text())
         super().keyPressEvent(event)
+    
+    def handle_generic_key_press(self, key):
+        """Handle generic key presses - can be extended for future functionality"""
+        print(f"[KEYBOARD] Key pressed: {key}")
+        # This method can be extended to handle additional keyboard commands
     
     def toggle_yolo_detection(self):
         """Toggle YOLO object detection on/off"""
@@ -765,6 +814,7 @@ class MainWindow(QWidget):
     def closeEvent(self, event):
         self.worker.stop()
         self.ocr_worker.stop()  # Stop OCR worker
+        self.keyboard_handler.stop()  # Stop keyboard handler thread
         self.cap.release()
         super().closeEvent(event)
 
