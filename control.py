@@ -56,7 +56,6 @@ class PtzCamera:
     def update_zoom_level(self, zoom_level):
         """Update the zoom level (called by external OCR)"""
         self.zoom_level = zoom_level
-        print(f"PTZ Camera zoom level updated to: {zoom_level}x")
 
     def get_zoom_level(self):
         """Get the current zoom level"""
@@ -65,6 +64,22 @@ class PtzCamera:
     def autofocus_on(self):
         # Command to enable autofocus
         self.send(bytes([0x81, 0x01, 0x04, 0x38, 0x02, 0xFF]))
+
+    def autofocus_off(self):
+        # Command to disable autofocus (manual focus mode)
+        self.send(bytes([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF]))
+
+    def focus_near(self, level=0x03):
+        # Focus near (variable speed 0x00 to 0x07)
+        self.send(bytes([0x81, 0x01, 0x04, 0x08, 0x20 + level, 0xFF]))
+
+    def focus_far(self, level=0x03):
+        # Focus far (variable speed 0x00 to 0x07)
+        self.send(bytes([0x81, 0x01, 0x04, 0x08, 0x30 + level, 0xFF]))
+
+    def focus_stop(self):
+        # Stop focus movement
+        self.send(bytes([0x81, 0x01, 0x04, 0x08, 0x00, 0xFF]))
 
     def zoom_in(self, level=0x03):
         # Zoom in (variable speed 0x00 to 0x07)

@@ -42,7 +42,6 @@ class OCRZoomRecognizer:
                     parts = text.split('x')
                     if parts[0].isdigit():
                         zoom_level = int(parts[0])
-                        print(f"OCR detected zoom level: {zoom_level}x (confidence: {confidence:.2f})")
                         return zoom_level
                         
             return None

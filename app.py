@@ -12,6 +12,7 @@ from ultralytics import YOLO
 from control import PtzCamera
 from detection_smoother import DetectionSmoother
 from ocr_zoom_recognizer import OCRZoomRecognizer
+from controller import JoystickController
 
 
 class KeyboardHandler(QThread):
@@ -188,6 +189,9 @@ class MainWindow(QWidget):
         self.worker = YoloWorker(self.model)
         self.worker.result_ready.connect(self.handle_detections)
         self.worker.start()
+
+        self.joystick_controller = JoystickController()
+        self.joystick_controller.start()
 
         # Initialize OCR worker
         self.ocr_worker = OCRWorker(self.ocr_recognizer)
@@ -815,6 +819,10 @@ class MainWindow(QWidget):
         self.worker.stop()
         self.ocr_worker.stop()  # Stop OCR worker
         self.keyboard_handler.stop()  # Stop keyboard handler thread
+        try:
+            self.joystick_controller.stop()
+        except Exception:
+            pass
         self.cap.release()
         super().closeEvent(event)
 
