@@ -1,7 +1,7 @@
 import hid
 import time
 from PyQt5.QtCore import QThread, pyqtSignal
-from control import PtzCamera
+from ptz_control import PtzControl
 
 REPORT_LEN = 8  # Your joystick sends 8 bytes
 
@@ -28,7 +28,7 @@ class JoystickController(QThread):
         self.device = None
         
         # PTZ camera control
-        self.ptz = ptz_camera or PtzCamera()
+        self.ptz = ptz_camera or PtzControl()
         
         # Joystick state for PTZ control
         self.joystick_deadzone = 20
@@ -236,7 +236,7 @@ class JoystickController(QThread):
     def _map_pct_to_speed(self, pct):
        # print(f"Mapping {pct} to speed")
         """Map 0..1 percentage to VISCA speed 0x01..0x0F"""
-        if pct < 0.15:
+        if pct < 0.8:
             return 0x01
         elif pct < 0.30:
             return 0x02

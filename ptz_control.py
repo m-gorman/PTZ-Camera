@@ -1,7 +1,7 @@
 import socket
 import time
 
-class PtzCamera:
+class PtzControl:
     def __init__(self, camera_ip="192.168.1.118", local_ip="192.168.1.100", port=52381):
         self.camera_ip = camera_ip
         self.camera_port = port

@@ -9,7 +9,7 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import QTimer, QThread, pyqtSignal, Qt
 from PyQt5.QtGui import QMouseEvent
 from ultralytics import YOLO
-from control import PtzCamera
+from ptz_control import PtzControl
 from detection_smoother import DetectionSmoother
 from ocr_zoom_recognizer import OCRZoomRecognizer
 from controller import JoystickController
@@ -144,7 +144,7 @@ class MainWindow(QWidget):
         self.setWindowTitle("YOLO Object Detection Viewer - Press 't' to toggle detection")
         self.setMinimumSize(800, 600)
         self.setFocusPolicy(Qt.StrongFocus)  # Enable keyboard focus
-        self.ptz = PtzCamera()
+        self.ptz = PtzControl()
         self.ocr_recognizer = OCRZoomRecognizer()
 
         self.layout = QHBoxLayout()
@@ -154,8 +154,6 @@ class MainWindow(QWidget):
         self.image_label.setScaledContents(True)
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.clicked.connect(self.handle_image_click)
-        self.image_label.wheel_zoomed.connect(self.handle_wheel_zoom)
         self.layout.addWidget(self.image_label)
 
         self.overlay_list = QListWidget(self.image_label)
@@ -175,7 +173,6 @@ class MainWindow(QWidget):
         self.overlay_list.setSelectionMode(QListWidget.SingleSelection)
         self.overlay_list.move(10, 10)
         self.overlay_list.resize(300, 400)
-        self.overlay_list.itemClicked.connect(self.handle_item_clicked)
         self.selected_object_key = None
 
         self.zoom_label = QLabel(self.image_label)
@@ -230,27 +227,9 @@ class MainWindow(QWidget):
         # Timer for stopping camera movement after click
         self.movement_timer = QTimer()
         self.movement_timer.setSingleShot(True)
-        self.movement_timer.timeout.connect(self.stop_camera_movement)
         
         # YOLO detection toggle state
         self.yolo_enabled = True
-        
-        # Initialize keyboard handler thread
-        self.keyboard_handler = KeyboardHandler(self)
-        self.keyboard_handler.toggle_yolo_signal.connect(self.toggle_yolo_detection)
-        self.keyboard_handler.key_pressed_signal.connect(self.handle_generic_key_press)
-        self.keyboard_handler.start()
-
-    def keyPressEvent(self, event):
-        """Handle keyboard events - now delegated to KeyboardHandler thread"""
-        # Pass the key press to the keyboard handler
-        self.keyboard_handler.handle_key_press(event.text())
-        super().keyPressEvent(event)
-    
-    def handle_generic_key_press(self, key):
-        """Handle generic key presses - can be extended for future functionality"""
-        print(f"[KEYBOARD] Key pressed: {key}")
-        # This method can be extended to handle additional keyboard commands
     
     def toggle_yolo_detection(self):
         """Toggle YOLO object detection on/off"""
@@ -286,21 +265,6 @@ class MainWindow(QWidget):
                 # Send frame to OCR worker thread instead of calling directly
                 self.ocr_worker.update_frame(self.last_frame)
 
-        # Draw click indicator
-        if self.click_indicator is not None:
-            x, y, frames_remaining = self.click_indicator
-            # Draw white square around click position
-            square_size = 20
-            cv2.rectangle(frame, (x - square_size//2, y - square_size//2), 
-                         (x + square_size//2, y + square_size//2), (255, 255, 255), 2)
-            
-            # Decrement frame counter
-            frames_remaining -= 1
-            if frames_remaining <= 0:
-                self.click_indicator = None
-            else:
-                self.click_indicator = (x, y, frames_remaining)
-
         # Draw detection boxes
         for det in self.detections:
             if not self.yolo_enabled:
@@ -321,84 +285,6 @@ class MainWindow(QWidget):
 
             cv2.putText(frame, label_text, (x1, y1 - 5),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
-
-            # If it's the selected target
-            if key == self.selected_object_key:
-                self.target_found = True
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
-                box_width = x2 - x1
-                box_height = y2 - y1
-
-                # 🔧 CAMERA CONTROL LOGIC: Pan/tilt to (cx, cy), zoom in
-                print(f"[PTZ] Follow target at ({cx}, {cy}), box size = {box_width}x{box_height}")
-                print(f"[PTZ] FRAME DIMS ({frame_w}, {frame_h}")
-                frame_cx = frame_w // 2
-                frame_cy = frame_h // 2
-                dx = cx - frame_cx
-                dy = cy - frame_cy
-
-                # Get current zoom level for speed calculation
-                current_zoom = self.get_current_zoom_level()
-                
-                # Calculate PTZ speed and direction using the new function
-                pan_speed, tilt_speed, pan_dir, tilt_dir = self.calculate_ptz_speed(
-                    dx, dy, frame_w, frame_h, current_zoom
-                )
-                
-                print(f"[PTZ] dx: {dx}, dy: {dy}, zoom: {current_zoom}")
-                print(f"[PTZ] pan_speed: {pan_speed}, tilt_speed: {tilt_speed}")
-                print(f"[PTZ] pan_dir: {pan_dir}, tilt_dir: {tilt_dir}")
-
-                # Apply PTZ movement if needed
-                if pan_dir != 0x03 or tilt_dir != 0x03:  # If either axis needs movement
-                    self.ptz.pan_tilt(pan_speed, tilt_speed, pan_dir, tilt_dir)
-                else:
-                    self.ptz.stop()
-                    self.ptz.zoom_stop()
-
-                box_w_pct = box_width / frame_w
-                box_h_pct = box_height / frame_h
-
-                print(">>> ZOOM BOX", box_w_pct, box_h_pct)
-
-                # 🔧 ZOOM CONTROL LOGIC: Automatic zoom based on target size and position
-                self.handle_automatic_zoom(dx, dy, box_w_pct, box_h_pct, frame_w, frame_h)
-
-
-                # Show zoom window (no boxes)
-                if self.last_frame is not None:
-                    h, w, _ = self.last_frame.shape
-                    pad = 70  # Increased from 20 to 70 (20 + 50 for extra padding)
-                    size = max(box_width, box_height) + pad
-                    half = size // 2
-                    x1_crop = max(0, cx - half)
-                    y1_crop = max(0, cy - half)
-                    x2_crop = min(w, cx + half)
-                    y2_crop = min(h, cy + half)
-                    crop = self.last_frame[y1_crop:y2_crop, x1_crop:x2_crop]
-                    if crop.size > 0:
-                        zoom_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-                        qimg = QImage(zoom_rgb.data, zoom_rgb.shape[1], zoom_rgb.shape[0],
-                                      zoom_rgb.strides[0], QImage.Format_RGB888)
-                        pix = QPixmap.fromImage(qimg).scaled(
-                            self.zoom_label.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-                        )
-                        self.zoom_label.setPixmap(pix)
-                        self.zoom_label.show()
-                break
-
-        # If not found
-        if not self.selected_object_key or not self.target_found:
-            self.zoom_label.hide()
-            # 🔧 CAMERA CONTROL LOGIC: Only stop once when we lose the target
-            if self.had_target_previous_frame:
-                print("[CAMERA] Lost target - stopping movement and resetting zoom control")
-                self.ptz.stop()
-                self.ptz.zoom_stop()
-                # Reset zoom tracking when we lose the target
-                self.last_zoom_action = None
-                self.zoom_cooldown = 0
 
         # Draw YOLO detection status indicator
         status_text = "YOLO: ON" if self.yolo_enabled else "YOLO: OFF"
@@ -451,102 +337,6 @@ class MainWindow(QWidget):
             key = item.text().lower().replace(" ", "_")
             item.setSelected(key == selected_key)
 
-    def handle_item_clicked(self, item):
-        if self.selected_object_key:
-            self.selected_object_key = None
-            self.overlay_list.setCurrentItem(None)
-            return
-        self.selected_object_key = item.text().lower().replace(" ", "_")
-        self.overlay_list.setCurrentItem(item)
-
-    def handle_image_click(self, x, y):            
-        # Convert click coordinates to frame coordinates
-        frame_coords = self.image_to_frame_coords(x, y)
-        if frame_coords is None:
-            return
-            
-        fx, fy = frame_coords
-        
-        # Find which detection box was clicked
-        clicked_detection = None
-        for det in self.detections:
-            x1, y1, x2, y2 = det['bbox']
-            if x1 <= fx <= x2 and y1 <= fy <= y2:
-                clicked_detection = det
-                break
-        
-        if clicked_detection:
-            label = clicked_detection['label']
-            obj_id = clicked_detection['id']
-            key = f"{label} {obj_id}".lower().replace(" ", "_")
-            
-            # Toggle selection
-            if self.selected_object_key == key:
-                self.selected_object_key = None
-                # Clear selection in list widget
-                for i in range(self.overlay_list.count()):
-                    item = self.overlay_list.item(i)
-                    item.setSelected(False)
-            else:
-                self.selected_object_key = key
-                # Update selection in list widget
-                for i in range(self.overlay_list.count()):
-                    item = self.overlay_list.item(i)
-                    item_key = item.text().lower().replace(" ", "_")
-                    item.setSelected(item_key == key)
-        else:
-            # Clicked outside any box - move camera to that position
-            self.move_camera_to_position(fx, fy)
-            
-            # Clear selection
-            self.selected_object_key = None
-            for i in range(self.overlay_list.count()):
-                item = self.overlay_list.item(i)
-                item.setSelected(False)
-        
-        # Set click indicator at the clicked position
-        self.click_indicator = (fx, fy, self.click_indicator_duration)
-
-    def move_camera_to_position(self, x, y):
-        """Move camera to face the specified position in the frame"""
-        if self.last_frame is None:
-            return
-            
-        frame_h, frame_w = self.last_frame.shape[:2]
-        frame_cx = frame_w // 2
-        frame_cy = frame_h // 2
-        
-        # Calculate distance from center
-        dx = x - frame_cx
-        dy = y - frame_cy
-        
-        # Get current zoom level for speed calculation
-        current_zoom = self.get_current_zoom_level()
-        
-        # Calculate PTZ speed and direction using the new function
-        pan_speed, tilt_speed, pan_dir, tilt_dir = self.calculate_ptz_speed(
-            dx, dy, frame_w, frame_h, current_zoom
-        )
-        
-        print(f"[CAMERA] Moving to ({x}, {y}), dx={dx}, dy={dy}, zoom={current_zoom}")
-        print(f"[CAMERA] pan_speed: {pan_speed}, tilt_speed: {tilt_speed}")
-        print(f"[CAMERA] pan_dir: {pan_dir}, tilt_dir: {tilt_dir}")
-        
-        # Send PTZ command
-        self.ptz.pan_tilt(pan_speed, tilt_speed, pan_dir, tilt_dir)
-        
-        # Stop movement after a short time (adjust duration as needed)
-        self.movement_timer.start(500)  # 500ms = 0.5 seconds
-
-    def stop_camera_movement(self):
-        """Stop camera movement"""
-        print("[CAMERA] Stopping movement")
-        self.ptz.stop()
-        self.ptz.zoom_stop()
-        # Reset zoom tracking for manual control
-        if self.last_zoom_action and self.last_zoom_action.startswith("manual_"):
-            self.last_zoom_action = None
-
     def handle_ocr_result(self, zoom_level):
         """Handle OCR result from worker thread"""
         if zoom_level is not None:
@@ -561,22 +351,6 @@ class MainWindow(QWidget):
     def get_current_zoom_level(self):
         """Get the current zoom level from PTZ camera"""
         return self.ptz.get_zoom_level()
-
-    def handle_wheel_zoom(self, direction):
-        """Handle mouse wheel zoom commands"""
-        if direction == 1:
-            print(f"[CAMERA] Manual zoom in (scroll up, speed: {self.zoom_speed})")
-            self.ptz.zoom_in(self.zoom_speed)
-            # Reset automatic zoom tracking since this is manual control
-            self.last_zoom_action = "manual_zoom_in"
-        elif direction == -1:
-            print(f"[CAMERA] Manual zoom out (scroll down, speed: {self.zoom_speed})")
-            self.ptz.zoom_out(self.zoom_speed)
-            # Reset automatic zoom tracking since this is manual control
-            self.last_zoom_action = "manual_zoom_out"
-        
-        # Stop zoom after a short time
-        self.movement_timer.start(500)  # 500ms for zoom
 
     def image_to_frame_coords(self, x, y):
         """Convert image label coordinates to frame coordinates"""
@@ -695,90 +469,6 @@ class MainWindow(QWidget):
             
         return pan_speed, tilt_speed, pan_dir, tilt_dir
 
-    def handle_automatic_zoom(self, dx, dy, box_w_pct, box_h_pct, frame_w, frame_h):
-        """
-        Handle automatic zoom control based on target position and size.
-        
-        Args:
-            dx: horizontal distance from center
-            dy: vertical distance from center  
-            box_w_pct: target width as percentage of frame width
-            box_h_pct: target height as percentage of frame height
-            frame_w: frame width
-            frame_h: frame height
-        """
-        # Decrement zoom cooldown
-        if self.zoom_cooldown > 0:
-            self.zoom_cooldown -= 1
-            return
-            
-        # Get current zoom level for adaptive behavior
-        current_zoom = self.get_current_zoom_level()
-        
-        # Calculate target size (use the larger dimension)
-        target_size = max(box_w_pct, box_h_pct)
-        
-        # Determine if target is centered enough for zoom consideration
-        is_centered = (abs(dx) < self.zoom_threshold_x and abs(dy) < self.zoom_threshold_y)
-        
-        min_size = self.min_target_size  # Less sensitive to zoom in
-        max_size = self.max_target_size  # More sensitive to zoom out
-        
-        print(f"[ZOOM] Target size: {target_size:.3f}, centered: {is_centered}, zoom: {current_zoom}")
-        print(f"[ZOOM] Min size: {min_size:.3f}, max size: {max_size:.3f}")
-        
-        # Determine zoom action
-        zoom_action = None
-        
-        if is_centered:
-            if target_size < min_size:
-                # Target is too small - zoom in
-                zoom_action = "zoom_in"
-                print(f"[ZOOM] Zooming IN - target too small ({target_size:.3f} < {min_size:.3f})")
-            elif target_size > max_size:
-                # Target is too large - zoom out
-                zoom_action = "zoom_out"
-                print(f"[ZOOM] Zooming OUT - target too large ({target_size:.3f} > {max_size:.3f})")
-            else:
-                # Target size is good - stop zooming
-                zoom_action = "zoom_stop"
-                print(f"[ZOOM] Stopping zoom - target size good ({min_size:.3f} <= {target_size:.3f} <= {max_size:.3f})")
-        else:
-            # Target not centered - stop zooming and let pan/tilt center it first
-            zoom_action = "zoom_stop"
-            print(f"[ZOOM] Stopping zoom - target not centered (dx={dx}, dy={dy})")
-        
-        # Prevent oscillation by checking if this is the same action as last time
-        if zoom_action == self.last_zoom_action:
-            # Same action - apply it
-            self.apply_zoom_action(zoom_action)
-        else:
-            # Different action - apply it and update tracking
-            self.apply_zoom_action(zoom_action)
-            self.last_zoom_action = zoom_action
-            # Set cooldown to prevent rapid changes
-            self.zoom_cooldown = 10  # Wait 10 frames before next zoom change
-
-    def apply_zoom_action(self, action):
-        """Apply the specified zoom action to the camera"""
-        if action == "zoom_in":
-            print(f"[ZOOM] Executing: ZOOM IN (speed: {self.zoom_speed})")
-            self.ptz.zoom_in(self.zoom_speed)
-        elif action == "zoom_out":
-            print(f"[ZOOM] Executing: ZOOM OUT (speed: {self.zoom_speed})")
-            self.ptz.zoom_out(self.zoom_speed)
-        elif action == "zoom_stop":
-            print(f"[ZOOM] Executing: ZOOM STOP")
-            self.ptz.zoom_stop()
-
-    def set_zoom_speed(self, speed):
-        """Set the zoom speed (0x00-0x07)"""
-        if 0x00 <= speed <= 0x07:
-            self.zoom_speed = speed
-            print(f"[ZOOM] Zoom speed set to: {speed}")
-        else:
-            print(f"[ZOOM] Invalid zoom speed: {speed} (must be 0x00-0x07)")
-
     def set_zoom_thresholds(self, min_size=None, max_size=None):
         """Set zoom thresholds for automatic zoom control"""
         if min_size is not None:
@@ -786,29 +476,6 @@ class MainWindow(QWidget):
         if max_size is not None:
             self.max_target_size = max_size
         print(f"[ZOOM] Zoom thresholds updated - min: {self.min_target_size:.3f}, max: {self.max_target_size:.3f}")
-
-    def get_zoom_status(self):
-        """Get current zoom status information"""
-        current_zoom = self.get_current_zoom_level()
-        return {
-            'current_zoom': current_zoom,
-            'zoom_speed': self.zoom_speed,
-            'min_target_size': self.min_target_size,
-            'max_target_size': self.max_target_size,
-            'last_action': self.last_zoom_action,
-            'cooldown': self.zoom_cooldown
-        }
-
-    def reset_zoom_control(self):
-        """Reset zoom control to default state"""
-        print("[ZOOM] Resetting zoom control to default state")
-        self.ptz.zoom_stop()
-        self.last_zoom_action = None
-        self.zoom_cooldown = 0
-        # Reset to default thresholds
-        self.min_target_size = 0.15
-        self.max_target_size = 0.6
-        self.zoom_speed = 0x03
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
