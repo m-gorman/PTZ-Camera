@@ -33,8 +33,9 @@ class JoystickController(QThread):
         # Joystick state for PTZ control
         self.joystick_deadzone = 20
         self.joystick_values = {"LX": 128, "LY": 128, "RX": 128, "RY": 128}
-        self.last_ptz_time = 0
-        self.ptz_update_interval = 0.05  # 50ms between PTZ updates
+        self.last_joystick_change_time = 0
+        self.joystick_settle_time = 0.1  # Wait 100ms after last joystick change before sending command
+        self.pending_ptz_update = False
         
         # Focus mode tracking
         self.manual_focus_mode = False
@@ -52,10 +53,13 @@ class JoystickController(QThread):
         # Override in subclasses if needed.
 
     def on_button_press(self, button_num):
-        print(f"Button {button_num} pressed")
+        # print(f"Button {button_num} pressed")
         
+        if button_num == 6:
+            print("[FOCUS] Switching to manual focus mode")
+            self.ptz.autofocus_on()
         # Handle focus controls
-        if button_num == 7:
+        elif button_num == 7:
             if not self.manual_focus_mode:
                 print("[FOCUS] Switching to manual focus mode")
                 self.ptz.autofocus_off()
@@ -79,12 +83,13 @@ class JoystickController(QThread):
             self.ptz.focus_stop()
 
     def on_joystick_move(self, axis_name, value):
-        print(f"{axis_name} moved to {value}")
+        # print(f"{axis_name} moved to {value}")
         
-        # Update joystick values and control PTZ camera
+        # Update joystick values and mark that we need a PTZ update
         if axis_name in self.joystick_values:
             self.joystick_values[axis_name] = value
-            self.update_ptz_from_joystick()
+            self.last_joystick_change_time = time.time()
+            self.pending_ptz_update = True
 
     def _open_device(self):
         vid, pid = self.vendor_id, self.product_id
@@ -117,6 +122,8 @@ class JoystickController(QThread):
                 break
 
             if not data:
+                # Check if joystick has settled and we need to send a PTZ update
+                self._check_joystick_settled()
                 continue
 
             # Axes
@@ -126,7 +133,6 @@ class JoystickController(QThread):
                     prev_axes[axis] = val
                     if "Y" in axis:
                         val = 255 - val
-                    # Emit signal and call callback
                     self.joystick_moved.emit(axis, val)
                     self.on_joystick_move(axis, val)
 
@@ -144,6 +150,8 @@ class JoystickController(QThread):
                         self.button_released.emit(i + 1)
                         self.on_button_release(i + 1)
             prev_buttons = btn_mask
+            
+            self._check_joystick_settled()
 
         # Cleanup
         try:
@@ -162,13 +170,19 @@ class JoystickController(QThread):
         self.quit()
         self.wait()
 
+    def _check_joystick_settled(self):
+        """Check if joystick has settled and send PTZ command if needed"""
+        if not self.pending_ptz_update:
+            return
+            
+        now = time.time()
+        if now - self.last_joystick_change_time >= self.joystick_settle_time:
+            print(f">>> JOYSTICK SETTLED: Sending command after {(now - self.last_joystick_change_time)*1000:.1f}ms")
+            self.pending_ptz_update = False
+            self.update_ptz_from_joystick()
+
     def update_ptz_from_joystick(self):
         """Update PTZ camera based on current joystick state"""
-        # Throttle PTZ updates to avoid overwhelming the camera
-        # now = time.time()
-        # if now - self.last_ptz_time < self.ptz_update_interval:
-        #     return
-        # self.last_ptz_time = now
         
         lx = self.joystick_values.get("LX", 128)
         ly = self.joystick_values.get("LY", 128)
@@ -178,8 +192,8 @@ class JoystickController(QThread):
         # Pan (LX): Left stick horizontal
         pan_dir = 0x03  # stop
         pan_speed = 0x00
-        print(f"LX: {lx}, LY: {ly}, RY: {ry}")
-        # if lx > dz:
+        # print(f"LX: {lx}, LY: {ly}, RY: {ry}")
+
         if lx < 127:
             pan_dir = 0x01  # left
         elif lx > 129:
@@ -195,13 +209,15 @@ class JoystickController(QThread):
             tilt_dir = 0x01  # up
         elif ly < 127:
             tilt_dir = 0x02  # down
-        tilt_pct = 100 * abs(128 - ly) / 128.0
+        tilt_pct = abs(128 - ly) / 128.0
+       # print(f"Tilt pct: {tilt_pct}", "Pan pct: {pan_pct}")
         tilt_speed = self._map_pct_to_speed(tilt_pct)
 
         print(f"Pan dir: {pan_dir}, Pan speed: {pan_speed}, Tilt dir: {tilt_dir}, Tilt speed: {tilt_speed}")
 
         # Apply pan/tilt movement
         if pan_dir != 0x03 or tilt_dir != 0x03:
+            print(f">>> CALLING PT: pan_speed={pan_speed:02x}, tilt_speed={tilt_speed:02x}, pan_dir={pan_dir}, tilt_dir={tilt_dir}")
             self.ptz.pan_tilt(pan_speed, tilt_speed, pan_dir, tilt_dir)
         else:
             self.ptz.stop()
@@ -218,7 +234,7 @@ class JoystickController(QThread):
             self.ptz.zoom_stop()
 
     def _map_pct_to_speed(self, pct):
-        print(f"Mapping {pct} to speed")
+       # print(f"Mapping {pct} to speed")
         """Map 0..1 percentage to VISCA speed 0x01..0x0F"""
         if pct < 0.15:
             return 0x01
@@ -256,6 +272,11 @@ class JoystickController(QThread):
         self.joystick_deadzone = max(0, min(127, deadzone))
         print(f"[JOYSTICK] Deadzone set to {self.joystick_deadzone}")
 
+    def set_settle_time(self, settle_seconds):
+        """Set the joystick settle time before sending PTZ commands in seconds"""
+        self.joystick_settle_time = max(0.01, settle_seconds)  # Minimum 10ms
+        print(f"[PTZ] Joystick settle time set to {self.joystick_settle_time:.3f} seconds")
+
     def get_ptz_camera(self):
         """Get the PTZ camera instance"""
         return self.ptz
@@ -275,3 +296,9 @@ class JoystickController(QThread):
     def get_focus_mode(self):
         """Get current focus mode"""
         return "manual" if self.manual_focus_mode else "auto"
+
+if __name__ == "__main__":
+    controller = JoystickController()
+    controller.start()
+    while 1:
+        continue
