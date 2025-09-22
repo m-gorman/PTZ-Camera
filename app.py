@@ -13,45 +13,7 @@ from ptz_control import PtzControl
 from detection_smoother import DetectionSmoother
 from ocr_zoom_recognizer import OCRZoomRecognizer
 from controller import JoystickController
-
-
-class KeyboardHandler(QThread):
-    """Separate thread for handling keyboard input"""
-    
-    # Signals for different keyboard events
-    toggle_yolo_signal = pyqtSignal()
-    key_pressed_signal = pyqtSignal(str)  # Generic signal for any key press
-    
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.running = False
-        self.parent_widget = parent
-        
-    def run(self):
-        """Main thread loop - this will be expanded for more complex keyboard handling"""
-        self.running = True
-        # Note: This thread monitors keyboard events through the parent widget's events
-        # The actual event handling is done through Qt's event system
-        while self.running:
-            self.msleep(10)  # Small delay to prevent high CPU usage
-    
-    def stop(self):
-        """Stop the keyboard handler thread"""
-        self.running = False
-        self.quit()
-        self.wait()
-    
-    def handle_key_press(self, key_text):
-        """Process keyboard input and emit appropriate signals"""
-        key_lower = key_text.lower()
-        
-        # Emit specific signals for known commands
-        if key_lower == 't':
-            self.toggle_yolo_signal.emit()
-        
-        # Emit generic signal for any key press (for future extensions)
-        self.key_pressed_signal.emit(key_lower)
-
+from yolo_worker import YoloWorker
 
 class ClickableLabel(QLabel):
     clicked = pyqtSignal(int, int)  # Signal to emit x, y coordinates
@@ -61,82 +23,6 @@ class ClickableLabel(QLabel):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(event.x(), event.y())
         super().mousePressEvent(event)
-    
-    def wheelEvent(self, event):
-        # Get the wheel delta (positive = scroll up, negative = scroll down)
-        delta = event.angleDelta().y()
-        if delta > 0:
-            self.wheel_zoomed.emit(1)  # Zoom in
-        elif delta < 0:
-            self.wheel_zoomed.emit(-1)  # Zoom out
-        event.accept()
-
-
-class YoloWorker(QThread):
-    result_ready = pyqtSignal(list)
-
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-        self.frame = None
-        self.running = True
-
-    def run(self):
-        while self.running:
-            if self.frame is not None:
-                results = self.model.track(self.frame, persist=True, verbose=False)[0]
-                detections = []
-                for box in results.boxes:
-                    x1, y1, x2, y2 = map(int, box.xyxy[0])
-                    label = self.model.names[int(box.cls[0])]
-                    track_id = int(box.id[0]) if box.id is not None else -1
-                    detections.append({
-                        'label': label,
-                        'id': track_id,
-                        'bbox': (x1, y1, x2, y2)
-                    })
-                self.result_ready.emit(detections)
-            time.sleep(0.01)
-
-    def update_frame(self, frame):
-        self.frame = frame.copy()
-
-    def stop(self):
-        self.running = False
-        self.quit()
-        self.wait()
-
-
-class OCRWorker(QThread):
-    zoom_level_ready = pyqtSignal(object)  # Signal to emit zoom level result
-
-    def __init__(self, ocr_recognizer):
-        super().__init__()
-        self.ocr_recognizer = ocr_recognizer
-        self.frame = None
-        self.running = True
-
-    def run(self):
-        while self.running:
-            if self.frame is not None:
-                try:
-                    # Process frame with OCR recognizer
-                    zoom_level = self.ocr_recognizer.process_frame(self.frame)
-                    self.zoom_level_ready.emit(zoom_level)
-                except Exception as e:
-                    print(f"OCR processing error: {e}")
-                    self.zoom_level_ready.emit(None)
-                self.frame = None  # Clear frame after processing
-            time.sleep(0.01)
-
-    def update_frame(self, frame):
-        self.frame = frame.copy()
-
-    def stop(self):
-        self.running = False
-        self.quit()
-        self.wait()
-
 
 class MainWindow(QWidget):
     def __init__(self):
@@ -190,18 +76,12 @@ class MainWindow(QWidget):
         self.joystick_controller = JoystickController()
         self.joystick_controller.start()
 
-        # Initialize OCR worker
-        self.ocr_worker = OCRWorker(self.ocr_recognizer)
-        self.ocr_worker.zoom_level_ready.connect(self.handle_ocr_result)
-        self.ocr_worker.start()
+        self.ocr_recognizer.start()
 
         self.detections = []
         self.last_frame = None
         self.target_found = False
-        self.had_target_previous_frame = False  # Track if we had a target in the previous frame
         self.smoother = DetectionSmoother(min_frames=1, max_miss=2)
-        self.bbox_history = {}  # {id: [bbox, ...]}
-        self.history_len = 1
         
         # Frame counter for OCR updates
         self.frame_counter = 0
@@ -262,8 +142,11 @@ class MainWindow(QWidget):
         if self.frame_counter >= self.ocr_update_interval:
             self.frame_counter = 0
             if self.last_frame is not None:
-                # Send frame to OCR worker thread instead of calling directly
-                self.ocr_worker.update_frame(self.last_frame)
+                # Send frame to OCR recognizer
+                self.ocr_recognizer.update_frame(self.last_frame)
+                # Check for updated zoom level
+                if self.ocr_recognizer.zoom is not None:
+                    self.ptz.update_zoom_level(self.ocr_recognizer.zoom)
 
         # Draw detection boxes
         for det in self.detections:
@@ -302,9 +185,6 @@ class MainWindow(QWidget):
             self.image_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
         self.image_label.setPixmap(pix)
-        
-        # Update target tracking state for next frame
-        self.had_target_previous_frame = self.target_found
 
     def handle_detections(self, detections):
         # Smooth detections by id
@@ -337,146 +217,6 @@ class MainWindow(QWidget):
             key = item.text().lower().replace(" ", "_")
             item.setSelected(key == selected_key)
 
-    def handle_ocr_result(self, zoom_level):
-        """Handle OCR result from worker thread"""
-        if zoom_level is not None:
-            # Update PTZ camera with the result
-            self.ptz.update_zoom_level(zoom_level)
-
-    def update_zoom_from_ocr(self):
-        """Update zoom level from OCR every 10 frames - now handled by worker thread"""
-        # This method is now deprecated - OCR processing is handled by OCRWorker
-        pass
-
-    def get_current_zoom_level(self):
-        """Get the current zoom level from PTZ camera"""
-        return self.ptz.get_zoom_level()
-
-    def image_to_frame_coords(self, x, y):
-        """Convert image label coordinates to frame coordinates"""
-        if self.last_frame is None:
-            return None
-            
-        # Get the current pixmap and its position within the label
-        pixmap = self.image_label.pixmap()
-        if pixmap is None:
-            return None
-            
-        # Get frame dimensions
-        frame_h, frame_w = self.last_frame.shape[:2]
-        
-        # Calculate the actual displayed image area
-        label_size = self.image_label.size()
-        pixmap_size = pixmap.size()
-        
-        # Calculate scaling to fit the label while maintaining aspect ratio
-        scale_x = label_size.width() / pixmap_size.width()
-        scale_y = label_size.height() / pixmap_size.height()
-        scale = min(scale_x, scale_y)
-        
-        # Calculate the actual displayed image size
-        display_w = int(pixmap_size.width() * scale)
-        display_h = int(pixmap_size.height() * scale)
-        
-        # Calculate the offset to center the image
-        offset_x = (label_size.width() - display_w) // 2
-        offset_y = (label_size.height() - display_h) // 2
-        
-        # Check if click is within the displayed image area
-        if (x < offset_x or x > offset_x + display_w or 
-            y < offset_y or y > offset_y + display_h):
-            return None
-        
-        # Convert click coordinates to pixmap coordinates
-        pixmap_x = (x - offset_x) / scale
-        pixmap_y = (y - offset_y) / scale
-        
-        # Convert pixmap coordinates to frame coordinates
-        # The pixmap is scaled from the original frame, so we can directly map
-        frame_x = int(pixmap_x * frame_w / pixmap_size.width())
-        frame_y = int(pixmap_y * frame_h / pixmap_size.height())
-        
-        # Check if coordinates are within frame bounds
-        if 0 <= frame_x < frame_w and 0 <= frame_y < frame_h:
-            return frame_x, frame_y
-        return None
-
-    def calculate_ptz_speed(self, dx, dy, frame_w, frame_h, zoom_level=None):
-        """
-        Calculate pan/tilt speed based on distance from center and zoom level.
-        
-        Args:
-            dx: horizontal distance from center (positive = right, negative = left)
-            dy: vertical distance from center (positive = down, negative = up)
-            frame_w: frame width
-            frame_h: frame height
-            zoom_level: current zoom level (optional, for future use)
-            
-        Returns:
-            tuple: (pan_speed, tilt_speed, pan_dir, tilt_dir)
-        """
-        frame_cx = frame_w // 2
-        frame_cy = frame_h // 2
-        
-        # Calculate distance as percentage of frame
-        xpct = abs(dx) / frame_cx if frame_cx > 0 else 0
-        ypct = abs(dy) / frame_cy if frame_cy > 0 else 0
-        
-        # Base speed calculation on distance percentage
-        # Speed ranges from 0x00 (stop) to 0x07 (fastest)
-        def calculate_speed(percentage):
-            if percentage < 0.1:
-                return 0x00  # Stop
-            elif percentage < 0.2:
-                return 0x01  # Very slow
-            elif percentage < 0.3:
-                return 0x02  # Slow
-            elif percentage < 0.5:
-                return 0x03  # Medium
-            elif percentage < 0.7:
-                return 0x04  # Medium-fast
-            else:
-                return 0x05  # Fast
-        
-        pan_speed = calculate_speed(xpct)
-        tilt_speed = calculate_speed(ypct)
-        
-        # Apply zoom level multiplier if available
-        if zoom_level is not None:
-            # Higher zoom levels should use slower speeds for more precise control
-            # Zoom level goes from 0-20, so we scale it to 0-1 range
-            zoom_multiplier = max(0.3, 1.0 - (zoom_level / 20.0))  # Reduce speed at higher zoom
-            pan_speed = max(0x00, int(pan_speed * zoom_multiplier))
-            tilt_speed = max(0x00, int(tilt_speed * zoom_multiplier))
-        
-        # Determine directions
-        threshold_x = frame_w / 10  # Deadzone
-        threshold_y = frame_h / 10
-        
-        if abs(dx) < threshold_x:
-            pan_dir = 0x03  # Stop
-        elif dx < 0:
-            pan_dir = 0x01  # Left
-        else:
-            pan_dir = 0x02  # Right
-            
-        if abs(dy) < threshold_y:
-            tilt_dir = 0x03  # Stop
-        elif dy < 0:
-            tilt_dir = 0x01  # Up
-        else:
-            tilt_dir = 0x02  # Down
-            
-        return pan_speed, tilt_speed, pan_dir, tilt_dir
-
-    def set_zoom_thresholds(self, min_size=None, max_size=None):
-        """Set zoom thresholds for automatic zoom control"""
-        if min_size is not None:
-            self.min_target_size = min_size
-        if max_size is not None:
-            self.max_target_size = max_size
-        print(f"[ZOOM] Zoom thresholds updated - min: {self.min_target_size:.3f}, max: {self.max_target_size:.3f}")
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.overlay_list.move(10, 10)
@@ -484,8 +224,7 @@ class MainWindow(QWidget):
 
     def closeEvent(self, event):
         self.worker.stop()
-        self.ocr_worker.stop()  # Stop OCR worker
-        self.keyboard_handler.stop()  # Stop keyboard handler thread
+        self.ocr_recognizer.stop()  # Stop OCR recognizer
         try:
             self.joystick_controller.stop()
         except Exception:
