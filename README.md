@@ -1,4 +1,4 @@
-# PTZ Camera Control with AI Object Detection
+# PTZ Camera Control with Object Detection
 
 A PyQt5-based application that provides intelligent PTZ (Pan-Tilt-Zoom) camera control with real-time YOLO object detection, joystick control, and OCR-based zoom level recognition.
 
